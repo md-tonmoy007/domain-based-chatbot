@@ -1,0 +1,20 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: rag-chatbot-qdrant
+    profiles: ["local-db"]
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - ./docker-data/qdrant:/qdrant/storage
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rag-chatbot-app
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
