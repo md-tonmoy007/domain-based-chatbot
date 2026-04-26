@@ -11,6 +11,7 @@ def bootstrap_services() -> None:
     try:
         qdrant = QdrantServiceClient()
         qdrant.ensure_collections()
+        qdrant.ensure_pdf_collections()
     except Exception as exc:  # pragma: no cover - startup safety
         logger.warning(
             "Skipping Qdrant bootstrap during startup: %s: %s",
@@ -18,7 +19,9 @@ def bootstrap_services() -> None:
             exc,
         )
     try:
-        KeywordIndexClient().ensure_tables()
+        keyword_index = KeywordIndexClient()
+        keyword_index.ensure_tables()
+        keyword_index.ensure_pdf_tables()
     except Exception as exc:  # pragma: no cover - startup safety
         logger.warning(
             "Skipping keyword index bootstrap during startup: %s: %s",

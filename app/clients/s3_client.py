@@ -38,6 +38,10 @@ class S3StorageClient:
         except Exception as exc:  # pragma: no cover - network path
             return False, f"S3 connection failed: {exc}"
 
+    def upload_bytes(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+        self._put_object(key=key, body=data, content_type=content_type)
+        return key
+
     def upload_markdown(self, key: str, markdown: str) -> str:
         self._put_object(key=key, body=markdown.encode("utf-8"), content_type="text/markdown; charset=utf-8")
         return key

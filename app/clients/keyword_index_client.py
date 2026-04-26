@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import get_settings
-from app.models.documents import ChunkDocument, PageDocument
+from app.models.documents import ChunkDocument, PageDocument, PdfChunk, PdfSection
 
 
 class KeywordIndexClient:
@@ -32,6 +32,36 @@ class KeywordIndexClient:
                     doc_id UNINDEXED,
                     domain UNINDEXED,
                     url UNINDEXED,
+                    title,
+                    heading_text,
+                    chunk_text,
+                    tokenize = 'unicode61'
+                );
+                """
+            )
+
+    def ensure_pdf_tables(self) -> None:
+        with self._connect() as connection:
+            connection.executescript(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS pdf_section_lexical USING fts5(
+                    section_id UNINDEXED,
+                    doc_id UNINDEXED,
+                    domain UNINDEXED,
+                    title,
+                    section_title,
+                    summary,
+                    heading_text,
+                    body_text,
+                    tokenize = 'unicode61'
+                );
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS pdf_chunk_lexical USING fts5(
+                    chunk_id UNINDEXED,
+                    section_id UNINDEXED,
+                    doc_id UNINDEXED,
+                    domain UNINDEXED,
+                    chunk_type UNINDEXED,
                     title,
                     heading_text,
                     chunk_text,
@@ -100,6 +130,129 @@ class KeywordIndexClient:
                     for chunk in chunks
                 ],
             )
+
+    def replace_pdf_section(
+        self,
+        section: PdfSection,
+        summary: str,
+        heading_text: str,
+        body_text: str,
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM pdf_section_lexical WHERE section_id = ?", (section.section_id,)
+            )
+            connection.execute(
+                """
+                INSERT INTO pdf_section_lexical (
+                    section_id, doc_id, domain, title, section_title, summary, heading_text, body_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    section.section_id,
+                    section.doc_id,
+                    section.domain,
+                    section.title,
+                    section.section_title,
+                    summary,
+                    heading_text,
+                    body_text,
+                ),
+            )
+
+    def replace_pdf_chunks(self, chunks: list[PdfChunk]) -> None:
+        if not chunks:
+            return
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM pdf_chunk_lexical WHERE section_id = ?",
+                (chunks[0].section_id,),
+            )
+            connection.executemany(
+                """
+                INSERT INTO pdf_chunk_lexical (
+                    chunk_id, section_id, doc_id, domain, chunk_type, title, heading_text, chunk_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        chunk.chunk_id,
+                        chunk.section_id,
+                        chunk.doc_id,
+                        chunk.domain,
+                        chunk.chunk_type,
+                        chunk.title,
+                        " > ".join(chunk.heading_path),
+                        chunk.chunk_text,
+                    )
+                    for chunk in chunks
+                ],
+            )
+
+    def search_pdf_sections(
+        self,
+        search_terms: list[str],
+        domain: str | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        if not search_terms:
+            return []
+        query = self._build_match_query(search_terms)
+        sql = """
+            SELECT
+                section_id,
+                doc_id,
+                domain,
+                title,
+                section_title,
+                summary,
+                heading_text,
+                body_text,
+                bm25(pdf_section_lexical, 3.0, 2.5, 2.0, 1.5, 1.0) AS rank
+            FROM pdf_section_lexical
+            WHERE pdf_section_lexical MATCH ?
+        """
+        params: list[Any] = [query]
+        if domain:
+            sql += " AND domain = ?"
+            params.append(domain)
+        sql += " ORDER BY rank LIMIT ?"
+        params.append(limit)
+        return self._fetch_all(sql, params)
+
+    def search_pdf_chunks(
+        self,
+        search_terms: list[str],
+        section_ids: list[str],
+        domain: str | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        if not search_terms or not section_ids:
+            return []
+        query = self._build_match_query(search_terms)
+        placeholders = ",".join("?" for _ in section_ids)
+        sql = f"""
+            SELECT
+                chunk_id,
+                section_id,
+                doc_id,
+                domain,
+                chunk_type,
+                title,
+                heading_text,
+                chunk_text,
+                bm25(pdf_chunk_lexical, 2.5, 1.5, 1.0) AS rank
+            FROM pdf_chunk_lexical
+            WHERE pdf_chunk_lexical MATCH ?
+              AND section_id IN ({placeholders})
+        """
+        params: list[Any] = [query, *section_ids]
+        if domain:
+            sql += " AND domain = ?"
+            params.append(domain)
+        sql += " ORDER BY rank LIMIT ?"
+        params.append(limit)
+        return self._fetch_all(sql, params)
 
     def search_pages(
         self,

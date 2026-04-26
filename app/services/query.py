@@ -32,6 +32,7 @@ class QueryService:
             domain_from_url(normalize_domain(request.domain)) if request.domain else None
         )
         self.keyword_index.ensure_tables()
+        self.keyword_index.ensure_pdf_tables()
         processed = self.preprocessor.process(request.question)
         semantic_queries = self.expander.expand(
             request.question,
@@ -39,29 +40,38 @@ class QueryService:
             limit=request.max_semantic_variants,
         )
 
-        semantic_pages = self._search_semantic_pages(semantic_queries, normalized_domain)
-        keyword_pages = self._search_keyword_pages(processed, normalized_domain)
+        # Search URL pages and PDF sections in parallel
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            f_sem_url = executor.submit(self._search_semantic_pages, semantic_queries, normalized_domain)
+            f_kw_url = executor.submit(self._search_keyword_pages, processed, normalized_domain)
+            f_sem_pdf = executor.submit(self._search_semantic_pdf_sections, semantic_queries, normalized_domain)
+            f_kw_pdf = executor.submit(self._search_keyword_pdf_sections, processed, normalized_domain)
+
+        all_semantic_pages = f_sem_url.result() + f_sem_pdf.result()
+        all_keyword_pages = f_kw_url.result() + f_kw_pdf.result()
+
         shortlisted_pages = self.fusion.fuse_pages(
-            semantic_pages=semantic_pages,
-            keyword_pages=keyword_pages,
+            semantic_pages=all_semantic_pages,
+            keyword_pages=all_keyword_pages,
             shortlist_size=min(request.top_pages, self.settings.query_shortlist_pages),
         )
-        shortlisted_doc_ids = [page.doc_id for page in shortlisted_pages]
 
-        keyword_chunks = self._search_keyword_chunks(
-            processed=processed,
-            doc_ids=shortlisted_doc_ids,
-            domain=normalized_domain,
-        )
-        semantic_chunks = self._search_semantic_chunks(
-            semantic_queries=semantic_queries,
-            doc_ids=shortlisted_doc_ids,
-            domain=normalized_domain,
-            shortlisted_pages=shortlisted_pages,
-        )
+        url_doc_ids = [p.doc_id for p in shortlisted_pages if p.source_type == "url"]
+        pdf_section_ids = [p.doc_id for p in shortlisted_pages if p.source_type == "pdf"]
+
+        # Search URL chunks and PDF chunks in parallel
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            f_kw_url_c = executor.submit(self._search_keyword_chunks, processed, url_doc_ids, normalized_domain)
+            f_sem_url_c = executor.submit(self._search_semantic_chunks, semantic_queries, url_doc_ids, normalized_domain, shortlisted_pages)
+            f_kw_pdf_c = executor.submit(self._search_keyword_pdf_chunks, processed, pdf_section_ids, normalized_domain)
+            f_sem_pdf_c = executor.submit(self._search_semantic_pdf_chunks, semantic_queries, pdf_section_ids, normalized_domain, shortlisted_pages)
+
+        all_keyword_chunks = f_kw_url_c.result() + f_kw_pdf_c.result()
+        all_semantic_chunks = f_sem_url_c.result() + f_sem_pdf_c.result()
+
         chunk_pool = self.fusion.build_chunk_pool(
-            keyword_chunks=keyword_chunks,
-            semantic_chunks=semantic_chunks,
+            keyword_chunks=all_keyword_chunks,
+            semantic_chunks=all_semantic_chunks,
             keyword_limit=self.settings.query_keyword_chunk_limit,
             semantic_limit=self.settings.query_semantic_chunk_limit,
         )
@@ -324,6 +334,193 @@ class QueryService:
             )
             ranked.append(entry)
         return sorted(ranked, key=lambda item: item["semantic_score"], reverse=True)
+
+    def _search_semantic_pdf_sections(
+        self,
+        semantic_queries: list[str],
+        domain: str | None,
+    ) -> list[dict[str, Any]]:
+        vectors = self.openai.embed_texts(semantic_queries)
+        hits_by_section: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=len(vectors) or 1) as executor:
+            futures = [
+                executor.submit(
+                    self.qdrant.query_pdf_sections,
+                    vector,
+                    domain,
+                    self.settings.query_semantic_page_limit,
+                )
+                for vector in vectors
+            ]
+        for query_index, future in enumerate(futures):
+            for rank, hit in enumerate(future.result(), start=1):
+                payload = hit.payload or {}
+                section_id = str(payload.get("section_id", hit.id))
+                vector_score = self._normalize_qdrant_score(hit.score)
+                title_bonus = lexical_similarity(semantic_queries[0], str(payload.get("section_title", ""))) * 0.12
+                summary_bonus = lexical_similarity(semantic_queries[0], str(payload.get("summary", ""))) * 0.18
+                entry = hits_by_section.setdefault(
+                    section_id,
+                    {
+                        "doc_id": section_id,   # treat section_id as doc_id for shortlisting
+                        "url": str(payload.get("url", "")),
+                        "title": f"{payload.get('title', '')} › {payload.get('section_title', '')}",
+                        "source_type": "pdf",
+                        "variant_hits": [],
+                        "best_vector_score": 0.0,
+                    },
+                )
+                entry["variant_hits"].append({"query_index": query_index, "rank": rank})
+                entry["best_vector_score"] = max(entry["best_vector_score"], vector_score)
+                entry["title_bonus"] = max(entry.get("title_bonus", 0.0), title_bonus)
+                entry["summary_bonus"] = max(entry.get("summary_bonus", 0.0), summary_bonus)
+
+        ranked: list[dict[str, Any]] = []
+        for entry in hits_by_section.values():
+            hits = entry["variant_hits"]
+            original_supported = any(item["query_index"] == 0 for item in hits)
+            multi_query_bonus = 0.1 * max(0, len(hits) - 1)
+            duplicate_penalty = 0.05 if not original_supported and len(hits) == 1 else 0.0
+            entry["semantic_score"] = (
+                entry["best_vector_score"]
+                + entry.get("title_bonus", 0.0)
+                + entry.get("summary_bonus", 0.0)
+                + multi_query_bonus
+                - duplicate_penalty
+            )
+            ranked.append(entry)
+        return sorted(ranked, key=lambda item: item["semantic_score"], reverse=True)
+
+    def _search_keyword_pdf_sections(
+        self,
+        processed: ProcessedQuery,
+        domain: str | None,
+    ) -> list[dict[str, Any]]:
+        rows = self.keyword_index.search_pdf_sections(processed.keyword_terms, domain, limit=50)
+        ranked: list[dict[str, Any]] = []
+        for row in rows:
+            section_title = str(row.get("section_title", ""))
+            title = str(row.get("title", ""))
+            text = " ".join([
+                title,
+                section_title,
+                str(row.get("summary", "")),
+                str(row.get("heading_text", "")),
+                str(row.get("body_text", "")),
+            ])
+            score, details = self._keyword_score(text, f"{title} {section_title}", processed.keyword_terms)
+            ranked.append(
+                {
+                    "doc_id": str(row["section_id"]),   # section_id as doc_id
+                    "url": f"pdf://{row.get('domain', '')}/{row.get('title', '')}",
+                    "title": f"{title} › {section_title}",
+                    "source_type": "pdf",
+                    "keyword_score": score,
+                    **details,
+                }
+            )
+        return sorted(ranked, key=lambda item: item["keyword_score"], reverse=True)
+
+    def _search_semantic_pdf_chunks(
+        self,
+        semantic_queries: list[str],
+        section_ids: list[str],
+        domain: str | None,
+        shortlisted_pages: list[Any],
+    ) -> list[dict[str, Any]]:
+        if not section_ids:
+            return []
+        page_scores = {page.doc_id: page.semantic_score for page in shortlisted_pages}
+        vectors = self.openai.embed_texts(semantic_queries)
+        hits_by_chunk: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=len(vectors) or 1) as executor:
+            futures = [
+                executor.submit(
+                    self.qdrant.query_pdf_chunks,
+                    vector,
+                    section_ids,
+                    domain,
+                    self.settings.query_semantic_chunk_limit,
+                )
+                for vector in vectors
+            ]
+        for query_index, future in enumerate(futures):
+            for rank, hit in enumerate(future.result(), start=1):
+                payload = hit.payload or {}
+                chunk_id = str(payload.get("chunk_id", hit.id))
+                heading_text = " > ".join(payload.get("heading_path", [])) if isinstance(payload.get("heading_path"), list) else str(payload.get("heading_path", ""))
+                vector_score = self._normalize_qdrant_score(hit.score)
+                heading_bonus = lexical_similarity(semantic_queries[0], heading_text) * 0.1
+                page_support_bonus = min(page_scores.get(str(payload.get("section_id", "")), 0.0), 1.0) * 0.08
+                entry = hits_by_chunk.setdefault(
+                    chunk_id,
+                    {
+                        "chunk_id": chunk_id,
+                        "doc_id": str(payload.get("section_id", "")),
+                        "url": str(payload.get("url", "")),
+                        "title": f"{payload.get('title', '')} › {payload.get('section_title', '')}",
+                        "heading_text": heading_text,
+                        "chunk_text": str(payload.get("chunk_text", "")),
+                        "chunk_type": str(payload.get("chunk_type", "text")),
+                        "variant_hits": [],
+                        "best_vector_score": 0.0,
+                    },
+                )
+                entry["variant_hits"].append({"query_index": query_index, "rank": rank})
+                entry["best_vector_score"] = max(entry["best_vector_score"], vector_score)
+                entry["heading_bonus"] = max(entry.get("heading_bonus", 0.0), heading_bonus)
+                entry["page_support_bonus"] = max(entry.get("page_support_bonus", 0.0), page_support_bonus)
+
+        ranked: list[dict[str, Any]] = []
+        for entry in hits_by_chunk.values():
+            multi_query_bonus = 0.08 * max(0, len(entry["variant_hits"]) - 1)
+            redundancy_penalty = 0.03 if len(entry["chunk_text"]) < 80 else 0.0
+            entry["semantic_score"] = (
+                entry["best_vector_score"]
+                + entry.get("heading_bonus", 0.0)
+                + entry.get("page_support_bonus", 0.0)
+                + multi_query_bonus
+                - redundancy_penalty
+            )
+            ranked.append(entry)
+        return sorted(ranked, key=lambda item: item["semantic_score"], reverse=True)
+
+    def _search_keyword_pdf_chunks(
+        self,
+        processed: ProcessedQuery,
+        section_ids: list[str],
+        domain: str | None,
+    ) -> list[dict[str, Any]]:
+        rows = self.keyword_index.search_pdf_chunks(
+            processed.keyword_terms,
+            section_ids,
+            domain,
+            limit=120,
+        )
+        ranked: list[dict[str, Any]] = []
+        for row in rows:
+            heading_text = str(row.get("heading_text", ""))
+            chunk_text = str(row.get("chunk_text", ""))
+            score, details = self._keyword_score(
+                f"{heading_text} {chunk_text}",
+                f"{row.get('title', '')} {heading_text}",
+                processed.keyword_terms,
+                heading_text=heading_text,
+            )
+            ranked.append(
+                {
+                    "chunk_id": str(row["chunk_id"]),
+                    "doc_id": str(row["section_id"]),
+                    "url": f"pdf://{row.get('domain', '')}/{row.get('title', '')}",
+                    "title": str(row.get("title", "")),
+                    "heading_text": heading_text,
+                    "chunk_text": chunk_text,
+                    "chunk_type": str(row.get("chunk_type", "text")),
+                    "keyword_score": score,
+                    **details,
+                }
+            )
+        return sorted(ranked, key=lambda item: item["keyword_score"], reverse=True)
 
     def _keyword_score(
         self,

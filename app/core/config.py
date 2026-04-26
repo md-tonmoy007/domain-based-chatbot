@@ -35,6 +35,15 @@ class Settings(BaseSettings):
     qdrant_collection_content: str = Field(
         default="ingestion-content-table", alias="QDRANT_COLLECTION_CONTENT"
     )
+    qdrant_collection_pdf_document: str = Field(
+        default="pdf-document-index", alias="QDRANT_COLLECTION_PDF_DOCUMENT"
+    )
+    qdrant_collection_pdf_section: str = Field(
+        default="pdf-section-index", alias="QDRANT_COLLECTION_PDF_SECTION"
+    )
+    qdrant_collection_pdf_chunks: str = Field(
+        default="pdf-content-chunks", alias="QDRANT_COLLECTION_PDF_CHUNKS"
+    )
     s3_bucket: str | None = Field(default=None, alias="S3_BUCKET")
     s3_region: str = Field(default="auto", alias="S3_REGION")
     s3_endpoint_url: str | None = Field(default=None, alias="S3_ENDPOINT_URL")

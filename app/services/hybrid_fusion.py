@@ -14,6 +14,7 @@ class RankedPage:
     keyword_score: float = 0.0
     semantic_rank: int | None = None
     keyword_rank: int | None = None
+    source_type: str = "url"   # "url" | "pdf"
     debug: dict[str, Any] = field(default_factory=dict)
 
 
@@ -50,6 +51,7 @@ class HybridFusionService:
                     url=str(item["url"]),
                     title=str(item["title"]),
                     fused_score=0.0,
+                    source_type=str(item.get("source_type", "url")),
                 ),
             )
             record.semantic_score = float(item["semantic_score"])
@@ -64,6 +66,7 @@ class HybridFusionService:
                     url=str(item["url"]),
                     title=str(item["title"]),
                     fused_score=0.0,
+                    source_type=str(item.get("source_type", "url")),
                 ),
             )
             record.keyword_score = float(item["keyword_score"])
