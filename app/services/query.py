@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
+import logging.handlers
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from app.clients.keyword_index_client import KeywordIndexClient
@@ -15,6 +18,28 @@ from app.services.query_expander import QueryExpander
 from app.services.query_preprocessor import ProcessedQuery, QueryPreprocessor
 from app.utils.text import lexical_similarity, token_counter
 from app.utils.url import domain_from_url, normalize_domain
+
+
+def _build_query_file_logger() -> logging.Logger:
+    log_dir = Path("logs")
+    log_dir.mkdir(exist_ok=True)
+    logger = logging.getLogger("query.results")
+    if logger.handlers:
+        return logger
+    handler = logging.handlers.RotatingFileHandler(
+        log_dir / "query_results.log",
+        maxBytes=10 * 1024 * 1024,  # 10 MB per file
+        backupCount=5,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s\n%(message)s\n"))
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False  # don't duplicate into the root/console handler
+    logger.addHandler(handler)
+    return logger
+
+
+_query_logger = _build_query_file_logger()
 
 
 class QueryService:
@@ -68,6 +93,22 @@ class QueryService:
 
         all_keyword_chunks = f_kw_url_c.result() + f_kw_pdf_c.result()
         all_semantic_chunks = f_sem_url_c.result() + f_sem_pdf_c.result()
+
+        self._log_search_results(
+            question=request.question,
+            domain=normalized_domain,
+            processed=processed,
+            semantic_queries=semantic_queries,
+            sem_url_pages=f_sem_url.result(),
+            kw_url_pages=f_kw_url.result(),
+            sem_pdf_sections=f_sem_pdf.result(),
+            kw_pdf_sections=f_kw_pdf.result(),
+            shortlisted_pages=shortlisted_pages,
+            sem_url_chunks=f_sem_url_c.result(),
+            kw_url_chunks=f_kw_url_c.result(),
+            sem_pdf_chunks=f_sem_pdf_c.result(),
+            kw_pdf_chunks=f_kw_pdf_c.result(),
+        )
 
         chunk_pool = self.fusion.build_chunk_pool(
             keyword_chunks=all_keyword_chunks,
@@ -522,6 +563,84 @@ class QueryService:
             )
         return sorted(ranked, key=lambda item: item["keyword_score"], reverse=True)
 
+    def _log_search_results(
+        self,
+        question: str,
+        domain: str | None,
+        processed: ProcessedQuery,
+        semantic_queries: list[str],
+        sem_url_pages: list[dict[str, Any]],
+        kw_url_pages: list[dict[str, Any]],
+        sem_pdf_sections: list[dict[str, Any]],
+        kw_pdf_sections: list[dict[str, Any]],
+        shortlisted_pages: list[Any],
+        sem_url_chunks: list[dict[str, Any]],
+        kw_url_chunks: list[dict[str, Any]],
+        sem_pdf_chunks: list[dict[str, Any]],
+        kw_pdf_chunks: list[dict[str, Any]],
+    ) -> None:
+        lines: list[str] = []
+        sep = "─" * 72
+
+        lines += [
+            sep,
+            f"QUERY      : {question}",
+            f"DOMAIN     : {domain or '(all)'}",
+            f"KEYWORDS   : {processed.keyword_tokens}",
+            f"PHRASES    : {processed.keyword_phrases}",
+            f"EXPANSIONS : {semantic_queries}",
+            sep,
+        ]
+
+        def _fmt_pages(rows: list[dict[str, Any]], label: str) -> list[str]:
+            out = [f"  {label} ({len(rows)} result(s)):"]
+            for i, r in enumerate(rows, 1):
+                score = r.get("semantic_score") or r.get("keyword_score") or 0.0
+                title = r.get("title", "")[:60]
+                url = r.get("url", "")[:80]
+                src = " [pdf]" if r.get("source_type") == "pdf" else ""
+                out.append(f"    {i:>2}. [{score:.4f}]{src} {title} — {url}")
+            return out
+
+        def _fmt_chunks(rows: list[dict[str, Any]], label: str) -> list[str]:
+            out = [f"  {label} ({len(rows)} result(s)):"]
+            for i, r in enumerate(rows, 1):
+                score = r.get("semantic_score") or r.get("keyword_score") or 0.0
+                title = r.get("title", "")[:40]
+                heading = r.get("heading_text", "")[:40]
+                snippet = r.get("chunk_text", "")[:80].replace("\n", " ")
+                chunk_type = r.get("chunk_type", "text")
+                out.append(
+                    f"    {i:>2}. [{score:.4f}] [{chunk_type}] {title}"
+                    f"{' / ' + heading if heading else ''}"
+                    f"\n          ↳ {snippet}"
+                )
+            return out
+
+        lines += ["PAGE SEARCH RESULTS"]
+        lines += _fmt_pages(sem_url_pages, "Semantic — URL pages")
+        lines += _fmt_pages(kw_url_pages, "Keyword  — URL pages")
+        lines += _fmt_pages(sem_pdf_sections, "Semantic — PDF sections")
+        lines += _fmt_pages(kw_pdf_sections, "Keyword  — PDF sections")
+
+        lines += [sep, "SHORTLISTED PAGES (after fusion)"]
+        for i, p in enumerate(shortlisted_pages, 1):
+            src = " [pdf]" if p.source_type == "pdf" else ""
+            lines.append(
+                f"  {i:>2}. fused={p.fused_score:.4f}"
+                f" sem={p.semantic_score:.4f} kw={p.keyword_score:.4f}"
+                f"{src} {p.title[:60]} — {p.url[:80]}"
+            )
+
+        lines += [sep, "CHUNK SEARCH RESULTS"]
+        lines += _fmt_chunks(sem_url_chunks, "Semantic — URL chunks")
+        lines += _fmt_chunks(kw_url_chunks, "Keyword  — URL chunks")
+        lines += _fmt_chunks(sem_pdf_chunks, "Semantic — PDF chunks")
+        lines += _fmt_chunks(kw_pdf_chunks, "Keyword  — PDF chunks")
+        lines.append(sep)
+
+        _query_logger.debug("\n".join(lines))
+
     def _keyword_score(
         self,
         text: str,
@@ -541,16 +660,15 @@ class QueryService:
         term_frequencies: dict[str, int] = {}
 
         for term in terms:
-            frequency = self._term_frequency(term, lowered_text, token_counts)
-            term_frequencies[term] = frequency
-            if frequency > 0:
-                matched_unique += 1
-            balanced_tf_score += min(frequency, 4) * 3.0
-            spam_penalty += max(frequency - 8, 0) * 2.0
-            if term in lowered_title:
-                title_bonus += 8.0
-            if heading_lower and term in heading_lower:
-                heading_bonus += 5.0
+            freq, tf, sp, tb, hb = self._score_term(
+                term, lowered_text, lowered_title, heading_lower, token_counts
+            )
+            term_frequencies[term] = freq
+            matched_unique += 1 if freq > 0 else 0
+            balanced_tf_score += tf
+            spam_penalty += sp
+            title_bonus += tb
+            heading_bonus += hb
 
         coverage_ratio = matched_unique / max(1, len(terms))
         coverage_score = 100 * coverage_ratio + (40 if matched_unique == len(terms) and terms else 0)
@@ -564,6 +682,22 @@ class QueryService:
             "term_frequencies": term_frequencies,
             "spam_penalty": spam_penalty,
         }
+
+    def _score_term(
+        self,
+        term: str,
+        lowered_text: str,
+        lowered_title: str,
+        heading_lower: str,
+        token_counts: Counter[str],
+    ) -> tuple[int, float, float, float, float]:
+        """Return (frequency, tf_score, spam_penalty, title_bonus, heading_bonus) for one term."""
+        frequency = self._term_frequency(term, lowered_text, token_counts)
+        tf_score = min(frequency, 4) * 3.0
+        spam_penalty = max(frequency - 8, 0) * 2.0
+        title_bonus = 8.0 if term in lowered_title else 0.0
+        heading_bonus = 5.0 if heading_lower and term in heading_lower else 0.0
+        return frequency, tf_score, spam_penalty, title_bonus, heading_bonus
 
     def _term_frequency(self, term: str, lowered_text: str, token_counts: Counter[str]) -> int:
         if " " in term:

@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.utils.url import domain_from_url, normalize_domain
 
 
 class QueryRequest(BaseModel):
@@ -8,6 +10,13 @@ class QueryRequest(BaseModel):
     top_chunks: int = Field(default=20, ge=1, le=40)
     debug: bool = False
     max_semantic_variants: int = Field(default=3, ge=1, le=3)
+
+    @field_validator("domain")
+    @classmethod
+    def normalize(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return domain_from_url(normalize_domain(v))
 
 
 class RetrievalHit(BaseModel):

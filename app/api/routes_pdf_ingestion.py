@@ -7,6 +7,7 @@ from app.schemas.pdf_ingestion import PdfIngestionAcceptedResponse, PdfIngestion
 from app.services.job_store import job_store
 from app.services.pdf_ingestion import PdfIngestionService
 from app.utils.ids import stable_hash
+from app.utils.url import domain_from_url, normalize_domain
 
 
 router = APIRouter(prefix="/documents/pdf", tags=["pdf-ingestion"])
@@ -26,6 +27,7 @@ async def ingest_pdf(
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
+    domain = domain_from_url(normalize_domain(domain))
     filename = file.filename
     job_id = stable_hash(
         f"{domain}:{filename}:{force_reingest}:{datetime.now(timezone.utc).isoformat()}"
